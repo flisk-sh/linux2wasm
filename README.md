@@ -43,7 +43,7 @@ Try it: `sh vendor/get.sh`, serve this folder (`python3 -m http.server`) and ope
 | Files | In the tab's memory, gone on reload |
 | Internet | None: the guest has no network |
 | Speed | Kernel work (fork, syscalls, files) near native; CPU-heavy code well behind native, fine for small scripts and simulations |
-| Commands run as | root, in `/root`, on pipes (unkernel's `exec`), killed with exit code 124 after their time |
+| Commands run as | root, in `/root`, on pipes (unkernel's `exec`), one call at a time. A command over its time is killed with exit code 124. A command that leaves a background program holding its output (`server &`) keeps the call open until the time ends, then reports 124 |
 
 | | v86 |
 |---|---|

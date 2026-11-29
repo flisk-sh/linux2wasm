@@ -103,6 +103,28 @@ describe('unkernel pod', () => {
   });
 });
 
+describe('unkernel pod install retry', () => {
+  test('a failed install can be tried again and the folder is mounted once', async () => {
+    let mounts = 0, tries = 0;
+    const vm = {
+      exec: async (_f, args) => {
+        const cmd = args[args.length - 1];
+        const b = (x) => new TextEncoder().encode(x);
+        if (cmd.startsWith('command -v python3')) return { stdout: b(''), stderr: b(''), exitCode: tries > 1 ? 0 : 1, signal: null };
+        if (cmd.startsWith('apk add')) { tries++; return { stdout: b(''), stderr: b(tries === 1 ? 'boom' : ''), exitCode: tries === 1 ? 1 : 0, signal: null }; }
+        return { stdout: new Uint8Array(), stderr: new Uint8Array(), exitCode: 0, signal: null };
+      },
+    };
+    const pod = podOverKernel(vm, { loadApks: async () => ({}), mount: async () => { mounts++; } });
+    const a = await pod.run('python3 x.py');
+    expect(a.exitCode).toBe(127);
+    expect(a.stderr).toContain('boom');
+    await pod.run('python3 x.py');
+    expect(mounts).toBe(1);
+    expect(tries).toBe(2);
+  });
+});
+
 describe('helpers', () => {
   test('wantsPython', () => {
     for (const c of ['python3 a.py', 'python -c 1', 'cd x && python3', 'pip install x', 'sh run.py']) expect(wantsPython(c)).toBe(true);
@@ -114,7 +136,10 @@ describe('helpers', () => {
     expect(exitOf({ exitCode: null, signal: 15 })).toBe(143);
     expect(exitOf({ exitCode: 2, signal: null })).toBe(2);
   });
-  test('dq keeps a path plain inside double quotes', () => expect(dq('a"$b`\\')).toBe('a\\"\\$b\\`\\\\'));
+  test('dq keeps a path plain inside double quotes and never an option', () => {
+    expect(dq('/a"$b`\\')).toBe('/a\\"\\$b\\`\\\\');
+    expect(dq('-x/a')).toBe('./-x/a');
+  });
   test('memoryDisk reads across views and refuses writes', () => {
     const bytes = new Uint8Array(1024).map((_, i) => i & 255);
     const d = memoryDisk(bytes);

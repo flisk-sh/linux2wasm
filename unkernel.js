@@ -39,7 +39,11 @@ export function exitOf(r, timedOut) {
 }
 
 // Paths come from a model: make them plain text inside a double-quoted shell word.
-export const dq = (v) => String(v).replace(/[\\"$`]/g, (c) => `\\${c}`);
+export const dq = (v) => {
+  const s = String(v);
+  // A relative path starting with "-" would be read as an option by cat and cp: "./" keeps it a path.
+  return (s.startsWith('/') ? s : `./${s}`).replace(/[\\"$`]/g, (c) => `\\${c}`);
+};
 
 const dec = new TextDecoder();
 // Output as text, cut at OUT_CAP bytes; a UTF-8 character split by the cut is dropped (as in pod.js).
@@ -52,7 +56,7 @@ export function memoryDisk(bytes) {
   return {
     size: bytes.length,
     readOnly: true,
-    flags: 8, // F_RO
+    flags: 1, // F_RO
     read(off, views) {
       for (const v of views) {
         v.set(bytes.subarray(off, off + v.length));
@@ -69,17 +73,28 @@ export function memoryDisk(bytes) {
 export function podOverKernel(vm, { loadApks, mount } = {}) {
   let dead = false;
   let python = null; // the install, once started
+  let mounted = false; // /mnt/apk is mounted (a mount cannot be made twice)
+  let queue = Promise.resolve();
+  // One call at a time, in order, as on the v86 engine: a write is finished before the run after it starts.
+  const one = (job) => {
+    const next = queue.then(job, job);
+    queue = next.catch(() => {});
+    return next;
+  };
 
-  async function exec(command, timeout, input) {
+  async function exec(command, timeout, input, raw = false) {
     if (dead) throw new Error('this browser pod has stopped');
     const ac = new AbortController();
     // The guest's own timeout kills the command; the page's timer is the backstop if the guest stops answering.
     const timer = setTimeout(() => ac.abort(), (timeout + 15) * 1000);
     try {
       const r = await vm.exec('timeout', ['-s', 'KILL', String(timeout), 'sh', '-c', command], { user: 'root', cwd: '/root', env: { HOME: '/root' }, input, signal: ac.signal, encoding: 'buffer', maxBuffer: 8 * OUT_CAP });
+      if (raw) return { stdout: r.stdout, stderr: r.stderr, exitCode: exitOf(r, false) };
       return { stdout: clipBytes(r.stdout), stderr: clipBytes(r.stderr), exitCode: exitOf(r, false), truncated: r.stdout.length > OUT_CAP || r.stderr.length > OUT_CAP };
     } catch (e) {
       if (ac.signal.aborted) return { stdout: '', stderr: 'the command did not finish in time', exitCode: 124, truncated: false };
+      // More output than the SDK's buffer: the program was killed. v86 hands back a cut answer, so do the same.
+      if (e?.code === 'ENOBUFS') return { stdout: '', stderr: 'the command printed too much (over 8 MB) and was stopped', exitCode: 1, truncated: true };
       throw e;
     } finally {
       clearTimeout(timer);
@@ -91,50 +106,58 @@ export function podOverKernel(vm, { loadApks, mount } = {}) {
     if (have.exitCode === 0) return;
     if (!loadApks) throw new Error('Python is not installed and there are no packages to install it from');
     const files = await loadApks();
-    await mount('/mnt/apk', files);
+    if (!mounted) {
+      await mount('/mnt/apk', files);
+      mounted = true;
+    }
     const r = await exec('apk add --no-network --quiet /mnt/apk/*.apk && ln -sf python3 /usr/bin/python', 300);
     if (r.exitCode !== 0) throw new Error(`could not install Python: ${(r.stderr || r.stdout).trim().slice(0, 500)}`);
   }
+
+  // The install happens once; a failed one can be tried again (the mount is kept).
+  const ensure = () => {
+    if (!python) python = ensurePython().catch((e) => ((python = null), Promise.reject(e)));
+    return python;
+  };
 
   return {
     engine: 'unkernel',
     features: { python: true },
     // Installs Python 3 now (otherwise it happens before the first command that names python).
-    python() {
-      if (!python) python = ensurePython().catch((e) => ((python = null), Promise.reject(e)));
-      return python;
-    },
-    async run(command, { timeout = 60 } = {}) {
-      const t = Math.min(Math.max(Number(timeout) || 60, 1), 600);
-      const c = String(command);
-      if (wantsPython(c)) {
-        try {
-          await this.python();
-        } catch (e) {
-          return { stdout: '', stderr: String(e.message || e), exitCode: 127, truncated: false };
+    python: () => one(ensure),
+    run: (command, { timeout = 60 } = {}) =>
+      one(async () => {
+        const t = Math.min(Math.max(Number(timeout) || 60, 1), 600);
+        const c = String(command);
+        if (wantsPython(c)) {
+          try {
+            await ensure();
+          } catch (e) {
+            return { stdout: '', stderr: String(e.message || e), exitCode: 127, truncated: false };
+          }
         }
-      }
-      return exec(c, t);
-    },
-    async write(path, content) {
-      const bytes = typeof content === 'string' ? enc.encode(content) : content;
-      if (bytes.length > MAX_FILE) throw new Error(`file is over ${MAX_FILE / 1024} KB`);
-      const r = await exec(`p="${dq(path)}"; mkdir -p "$(dirname "$p")" && cat >"$p"`, 30, bytes);
-      if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `could not write ${path}`);
-    },
-    async read(path) {
-      if (dead) throw new Error('this browser pod has stopped');
-      const r = await vm.exec('sh', ['-c', `p="${dq(path)}"; [ -f "$p" ] || { echo "no such file: $p" >&2; exit 2; }; [ "$(wc -c <"$p")" -le ${MAX_FILE} ] || { echo "file is over ${MAX_FILE / 1024} KB" >&2; exit 3; }; cat "$p"`], { user: 'root', cwd: '/root', encoding: 'buffer' });
-      if (r.exitCode !== 0) throw new Error(dec.decode(r.stderr).trim() || `could not read ${path}`);
-      const bytes = r.stdout;
-      try {
-        return { content: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'utf8' };
-      } catch {
-        let bin = '';
-        for (const b of bytes) bin += String.fromCharCode(b);
-        return { content: btoa(bin), encoding: 'base64' };
-      }
-    },
+        return exec(c, t);
+      }),
+    write: (path, content) =>
+      one(async () => {
+        const bytes = typeof content === 'string' ? enc.encode(content) : content;
+        if (bytes.length > MAX_FILE) throw new Error(`file is over ${MAX_FILE / 1024} KB`);
+        const r = await exec(`p="${dq(path)}"; mkdir -p -- "$(dirname -- "$p")" && cat >"$p"`, 30, bytes);
+        if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `could not write ${path}`);
+      }),
+    read: (path) =>
+      one(async () => {
+        const r = await exec(`p="${dq(path)}"; [ -f "$p" ] || { echo "no such file: $p" >&2; exit 2; }; [ "$(wc -c <"$p")" -le ${MAX_FILE} ] || { echo "file is over ${MAX_FILE / 1024} KB" >&2; exit 3; }; cat "$p"`, 30, undefined, true);
+        if (r.exitCode !== 0) throw new Error(dec.decode(r.stderr).trim() || `could not read ${path}`);
+        const bytes = r.stdout;
+        try {
+          return { content: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'utf8' };
+        } catch {
+          let bin = '';
+          for (const b of bytes) bin += String.fromCharCode(b);
+          return { content: btoa(bin), encoding: 'base64' };
+        }
+      }),
     async stop() {
       dead = true;
       await Promise.resolve(vm.stop?.()).catch(() => {});
