@@ -16,9 +16,11 @@
   const $ = (id) => document.getElementById(id);
   const t0 = performance.now();
   try {
-    const pod = await startBrowserPod({ base: new URL('./vendor/', location.href).href });
+    const engine = new URLSearchParams(location.search).get('engine') || 'auto';
+    const pod = await startBrowserPod({ base: new URL('./vendor/', location.href).href, engine, onFallback: (e) => console.warn('unkernel did not start, using v86:', e) });
     window.pod = pod;
-    $('state').textContent = `Ready in ${((performance.now() - t0) / 1000).toFixed(1)} s. Nothing leaves this tab.`;
+    const what = pod.engine === 'unkernel' ? 'Alpine Linux on unkernel (python3 installs on first use)' : 'busybox Linux on v86';
+    $('state').textContent = `${what}, ready in ${((performance.now() - t0) / 1000).toFixed(1)} s. Nothing leaves this tab.`;
     $('cmd').disabled = false;
     $('cmd').focus();
     $('cmd').addEventListener('keydown', async (e) => {
@@ -26,7 +28,7 @@
       const command = e.target.value;
       e.target.value = '';
       const t = performance.now();
-      const r = await pod.run(command);
+      const r = await pod.run(command, { timeout: 300 });
       $('out').textContent += `$ ${command}\n${r.stdout}${r.stderr}[exit ${r.exitCode}, ${Math.round(performance.now() - t)} ms]\n`;
     });
   } catch (e) {

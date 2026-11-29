@@ -1,8 +1,9 @@
 // Browser pod: a pod that runs in the visitor's own browser tab. No account, no key, no server.
-// It is a small real Linux (kernel + busybox) on the v86 x86 emulator (WebAssembly). Same contract as every fleet
-// provider: start, run, write, read, stop. It is the tab's memory: closing the tab ends the pod and its files.
+// Two engines, one contract (start, run, write, read, stop, the same as every fleet provider). unkernel.js: a real
+// Linux 7.x kernel compiled to WebAssembly under Alpine, with Python on first use. This file: a small real Linux
+// (kernel + busybox) on the v86 x86 emulator, for browsers without JSPI. Closing the tab ends the pod and its files.
 //
-// How a command runs: the command text goes into a file on a folder shared with the page (9p), a one-line call on the
+// How a command runs on v86: the command text goes into a file on a folder shared with the page (9p), a one-line call on the
 // serial console runs it, and stdout, stderr and the exit code come back as files. Nothing is parsed out of the console
 // except one "done" mark, so any output (binary, huge, with prompts in it) is safe.
 const enc = new TextEncoder();
@@ -130,8 +131,8 @@ export function podOver(engine, { wait = (ms) => new Promise((r) => setTimeout(r
   };
 }
 
-// Starts the Linux in this tab. base: the address the engine and image files are served from (the vendor/ folder).
-export async function startBrowserPod({ base, memoryMb = 128, bootMs } = {}) {
+// Starts the v86 Linux (kernel 6.8 and busybox, x86 emulated) in this tab. base: the vendor/ folder.
+export async function startV86Pod({ base, memoryMb = 128, bootMs } = {}) {
   const root = String(base).replace(/\/?$/, '/');
   const { V86 } = await import(/* @vite-ignore */ `${root}libv86.mjs`);
   const engine = new V86({
@@ -150,5 +151,25 @@ export async function startBrowserPod({ base, memoryMb = 128, bootMs } = {}) {
   });
   const pod = podOver(engine);
   await pod.ready(bootMs);
-  return pod;
+  return Object.assign(pod, { engine: 'v86', features: { python: false } });
+}
+
+// Which engine this browser will get: unkernel where it has JSPI (WebAssembly.Suspending), else v86.
+export const pickEngine = (wasm = globalThis.WebAssembly) => (typeof wasm?.Suspending === 'function' && typeof wasm?.promising === 'function' ? 'unkernel' : 'v86');
+
+// Starts a Linux in this tab. base: the vendor/ folder. engine: 'auto' (default), 'unkernel' or 'v86'.
+// 'auto' starts unkernel (Alpine, Python on first use, boots in under a second) where the browser can run it, and v86
+// where it cannot or unkernel fails to start. The pod says which it got in pod.engine, and pod.features.python.
+export async function startBrowserPod({ base, engine = 'auto', memoryMb, bootMs, onFallback } = {}) {
+  const want = engine === 'auto' ? pickEngine() : engine;
+  if (want === 'unkernel') {
+    try {
+      const { startUnkernelPod } = await import('./unkernel.js');
+      return await startUnkernelPod({ base, memoryMb });
+    } catch (e) {
+      if (engine !== 'auto') throw e;
+      onFallback?.(e);
+    }
+  }
+  return startV86Pod({ base, memoryMb, bootMs });
 }
