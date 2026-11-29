@@ -11,5 +11,7 @@
     "migrations-append-only": "block",
     "release-integrity": "block",
     "tests-with-change": "block"
-  }
+  },
+  "status": "experimental",
+  "owner": "@odykyi"
 }
