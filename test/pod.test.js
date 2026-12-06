@@ -146,6 +146,39 @@ describe('browser pod helpers', () => {
     expect(exitOf('', true)).toBe(124);
     expect(exitOf('', false)).toBe(-1);
   });
+  test('stop rejects an active command and its queue without waiting for the serial timeout', async () => {
+    const submitted = Promise.withResolvers();
+    const typed = [];
+    let destroyed = 0;
+    let reads = 0;
+    const engine = {
+      add_listener() {},
+      serial0_send(line) { typed.push(line); submitted.resolve(); },
+      create_file: async () => {},
+      read_file: async () => { reads++; return new Uint8Array(); },
+      destroy() { destroyed++; },
+    };
+    const pod = podOver(engine);
+    const active = pod.run('sleep 300', { timeout: 600 });
+    const activeError = active.catch((error) => error.message);
+    await submitted.promise;
+    const queuedError = pod.write('later', 'queued').catch((error) => error.message);
+    await Promise.all([pod.stop(), pod.stop()]);
+    let timer;
+    try {
+      const errors = await Promise.race([
+        Promise.all([activeError, queuedError]),
+        new Promise((resolve) => { timer = setTimeout(() => resolve('still pending'), 100); }),
+      ]);
+      expect(errors).toEqual(['this browser pod has stopped', 'this browser pod has stopped']);
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(destroyed).toBe(1);
+    expect(reads).toBe(0);
+    expect(typed).toHaveLength(1);
+  });
+
   test('a pod that never shows a prompt fails to start', async () => {
     const quiet = { add_listener() {}, serial0_send() {}, create_file: async () => {}, read_file: async () => new Uint8Array() };
     await expect(podOver(quiet).ready(50)).rejects.toThrow(/did not start/);

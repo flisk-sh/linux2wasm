@@ -41,47 +41,62 @@ function clipBytes(bytes) {
 }
 
 // engine: the v86 instance (or a fake with the same five methods, for tests).
-export function podOver(engine, { wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export function podOver(engine) {
   let serial = '';
-  let waiters = [];
+  const waiters = new Set();
   let n = 0;
   let queue = Promise.resolve();
-  let dead = false;
+  let shutdown;
+  const stopped = () => new Error('this browser pod has stopped');
+  const checkRunning = () => {
+    if (shutdown) throw stopped();
+  };
   engine.add_listener('serial0-output-byte', (b) => {
     serial += String.fromCharCode(b);
     if (serial.length > 20_000) serial = serial.slice(-10_000);
-    waiters = waiters.filter((w) => {
-      if (!serial.includes(w.mark)) return true;
-      w.done(true);
-      return false;
-    });
+    for (const waiter of waiters) {
+      if (serial.includes(waiter.mark)) waiter.finish(true);
+    }
   });
-  // Resolves true when the mark shows on the console, false when the time runs out.
+  // Resolves on the mark or timeout, rejects on stop. Each outcome clears the timer.
   const seen = (mark, ms) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
+      checkRunning();
       if (serial.includes(mark)) return resolve(true);
-      const w = { mark, done: resolve };
-      waiters.push(w);
-      wait(ms).then(() => {
-        waiters = waiters.filter((x) => x !== w);
-        resolve(false);
-      });
+      const waiter = {
+        mark,
+        finish(found, error) {
+          clearTimeout(timer);
+          waiters.delete(waiter);
+          if (error) reject(error);
+          else resolve(found);
+        },
+      };
+      const timer = setTimeout(() => waiter.finish(false), ms);
+      waiters.add(waiter);
     });
-  const type = (line) => engine.serial0_send(`${line}\n`);
+  const type = (line) => {
+    checkRunning();
+    engine.serial0_send(`${line}\n`);
+  };
   const one = (job) => {
-    const next = queue.then(job, job);
+    const next = queue.then(() => {
+      checkRunning();
+      return job();
+    });
     queue = next.catch(() => {});
     return next;
   };
   const file = (name) => engine.read_file(`/.pod/${name}`).catch(() => new Uint8Array());
 
   async function exec(command, timeout) {
-    if (dead) throw new Error('this browser pod has stopped');
+    checkRunning();
     const id = ++n;
     await engine.create_file(`/.pod/c${id}`, enc.encode(`${command}\n`));
     // The mark is typed with a gap ('' between the letters) so the console's echo of this line never matches it.
     type(`sh /mnt/.pod/run ${id} ${timeout}; echo "@@pod""done${id}@@"`);
     const ok = await seen(`@@poddone${id}@@`, (timeout + 15) * 1000);
+    checkRunning();
     const [o, e, x] = await Promise.all([file(`o${id}`), file(`e${id}`), file(`x${id}`)]);
     type(`rm -f /mnt/.pod/c${id} /mnt/.pod/o${id} /mnt/.pod/e${id} /mnt/.pod/x${id}`);
     return {
@@ -100,6 +115,7 @@ export function podOver(engine, { wait = (ms) => new Promise((r) => setTimeout(r
       // The shared folder's own directory is made from inside: the page can only add files to a folder that exists.
       type('stty -echo; mount -t 9p host9p /mnt 2>/dev/null; mkdir -p /mnt/.pod; export HOME=/root; echo "@@pod""up@@"');
       if (!(await seen('@@podup@@', 30_000))) throw new Error('the browser pod could not share its folder');
+      checkRunning();
       await engine.create_file('/.pod/run', enc.encode(RUNNER));
     },
     run: (command, { timeout = 60 } = {}) => one(() => exec(String(command), Math.min(Math.max(Number(timeout) || 60, 1), 600))),
@@ -115,7 +131,9 @@ export function podOver(engine, { wait = (ms) => new Promise((r) => setTimeout(r
       one(async () => {
         const r = await exec(`p=${sq(path)}; [ -f "$p" ] || { echo "no such file: $p" >&2; exit 2; }; [ "$(wc -c <"$p")" -le ${MAX_FILE} ] || { echo "file is over ${MAX_FILE / 1024} KB" >&2; exit 3; }; cp "$p" /mnt/.pod/out`, 30);
         if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `could not read ${path}`);
+        checkRunning();
         const bytes = await engine.read_file('/.pod/out');
+        checkRunning();
         try {
           // Preserve a leading BOM when callers read and rewrite a file.
           return { content: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), encoding: 'utf8' };
@@ -125,9 +143,12 @@ export function podOver(engine, { wait = (ms) => new Promise((r) => setTimeout(r
           return { content: btoa(bin), encoding: 'base64' };
         }
       }),
-    async stop() {
-      dead = true;
-      await Promise.resolve(engine.destroy?.()).catch(() => {});
+    stop() {
+      if (!shutdown) {
+        shutdown = Promise.resolve().then(() => engine.destroy?.()).catch(() => {});
+        for (const waiter of waiters) waiter.finish(false, stopped());
+      }
+      return shutdown;
     },
   };
 }
