@@ -151,7 +151,7 @@ export function podOverKernel(vm, { loadApks, mount } = {}) {
         if (r.exitCode !== 0) throw new Error(dec.decode(r.stderr).trim() || `could not read ${path}`);
         const bytes = r.stdout;
         try {
-          return { content: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'utf8' };
+          return { content: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), encoding: 'utf8' };
         } catch {
           let bin = '';
           for (const b of bytes) bin += String.fromCharCode(b);

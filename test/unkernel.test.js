@@ -77,6 +77,12 @@ describe('unkernel pod', () => {
     expect(await pod.read('site/a "$b" `c`.txt')).toEqual({ content: 'hello $x `y`', encoding: 'utf8' });
   });
 
+  test('write then read preserves a leading UTF-8 BOM', async () => {
+    const content = '\uFEFFfirst line\n';
+    await pod.write('site/bom.txt', content);
+    expect(await pod.read('site/bom.txt')).toEqual({ content, encoding: 'utf8' });
+  });
+
   test('binary files come back as base64', async () => {
     await pod.write('b.bin', new Uint8Array([0, 255, 254]));
     expect(await pod.read('b.bin')).toEqual({ content: 'AP/+', encoding: 'base64' });
