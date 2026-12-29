@@ -4,6 +4,8 @@
 set -eu
 cd "$(dirname "$0")"
 V86=0.5.473
+# A commit, not a branch: copy/v86 changed these files on master on 2026-12-29 and every download stopped at the checksum.
+BIOS="https://raw.githubusercontent.com/copy/v86/b8a39b11dd2076870699e6cac053556271b9bfab/bios"
 get() { # name url sha256
   if [ -f "$1" ] && echo "$3  $1" | shasum -a 256 -c - >/dev/null 2>&1; then echo "ok    $1"; return; fi
   curl -fsSL --retry 3 -o "$1.part" "$2"
@@ -12,8 +14,8 @@ get() { # name url sha256
 }
 get libv86.mjs  "https://cdn.jsdelivr.net/npm/v86@$V86/build/libv86.mjs" f9f3b4cae7dafb882e10e51aae9137ec52d5aed5ffbc9026f9081c73bbaae4c8
 get v86.wasm    "https://cdn.jsdelivr.net/npm/v86@$V86/build/v86.wasm"   2f0c4150f266415b754a84a32e6f8e4c975a1d3abb94c78b047fa30027db1ef1
-get seabios.bin "https://raw.githubusercontent.com/copy/v86/master/bios/seabios.bin" 73e3f359102e3a9982c35fce98eb7cd08f18303ac7f1ba6ebfbe6cdc1c244d98
-get vgabios.bin "https://raw.githubusercontent.com/copy/v86/master/bios/vgabios.bin" a4bc0d80cc3ca028c73dafa8fee396b8d054ce87ebd8abfbd31b06b437607880
+get seabios.bin "$BIOS/seabios.bin" 73e3f359102e3a9982c35fce98eb7cd08f18303ac7f1ba6ebfbe6cdc1c244d98
+get vgabios.bin "$BIOS/vgabios.bin" a4bc0d80cc3ca028c73dafa8fee396b8d054ce87ebd8abfbd31b06b437607880
 get linux.bin   "https://i.copy.sh/buildroot-bzimage68.bin" 507a759c70ab7a490a233be454d0b5b88bc667956a410b531cb4edc091e2eb1c
 
 # The unkernel engine (unkernel.js): a real Linux 7.x kernel compiled to WebAssembly, and Alpine Linux 3.24 (aarch64).
